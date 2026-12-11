@@ -1,3 +1,4 @@
+import contextlib
 import hashlib
 import json
 import logging
@@ -1154,6 +1155,20 @@ class Download:
                     raise DownloadPipelineError(category, f"{category} 失败: {last_error}", hint=hint)
 
                 time.sleep(_backoff(attempts[category]))
+        # 完整性闸: Content-Length 只在部分上游/代理响应里存在, chunked 响应
+        # 截断时大小校验完全失效。rename 前用 mutagen 实际解析下载体, 解析
+        # 不过即视为损坏(network 可重试), 绝不把坏文件落成最终音频。
+        try:
+            MP3(temp_file) if is_mp3 else FLAC(temp_file)
+        except (MutagenError, OSError, ValueError) as exc:
+            with contextlib.suppress(OSError):
+                os.remove(temp_file)
+            track_metadata["_download_status"] = "failed"
+            raise DownloadPipelineError(
+                "network",
+                f"下载内容校验失败(非有效{'MP3' if is_mp3 else 'FLAC'}): {exc}",
+                hint="响应体损坏或被截断，已丢弃并重试。",
+            )
         try:
             if is_mp3:
                 metadata.tag_mp3(temp_file, root_dir, final_file, track_metadata, album_or_track_metadata, is_track, em_image=self.embed_art)
