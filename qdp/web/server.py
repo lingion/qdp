@@ -871,6 +871,7 @@ def _prime_audio_cache(track_id: str, fmt: int, upstream_url: str) -> None:
             os.makedirs(os.path.dirname(cache_file), exist_ok=True)
             r = requests.get(upstream_url, headers={"User-Agent": _get_user_agent()}, stream=True, timeout=60)
             r.raise_for_status()
+            expected = int(r.headers.get("Content-Length") or 0)
             total = 0
             with open(cache_tmp, 'wb') as fp:
                 for chunk in r.iter_content(chunk_size=1024 * 64):
@@ -880,6 +881,9 @@ def _prime_audio_cache(track_id: str, fmt: int, upstream_url: str) -> None:
                     total += len(chunk)
                     if total > _MAX_STREAM_BYTES:
                         raise OSError("stream exceeded cache limit")
+            # 截断的预热缓存一旦发布会被永久回放, 必须比对 Content-Length
+            if expected and total != expected:
+                raise OSError(f"cache size mismatch: expected={expected}, actual={total}")
             os.replace(cache_tmp, cache_file)
             logger.info("Primed audio cache for track %s fmt %s -> %s", track_id, fmt, cache_file)
         except Exception as exc:
@@ -2258,9 +2262,10 @@ class _QDPWebHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache")
         self.end_headers()
 
+        cache_tmp = None
+        expected_len = int(r.headers.get("Content-Length") or 0) if r.status_code == 200 else 0
         try:
             bytes_written = 0
-            cache_tmp = None
             cache_fp = None
             if cache_file and not rng and r.status_code == 200:
                 try:
@@ -2284,15 +2289,24 @@ class _QDPWebHandler(BaseHTTPRequestHandler):
             if cache_fp:
                 cache_fp.close()
                 cache_fp = None
-                try:
-                    os.replace(cache_tmp, cache_file)
-                except OSError:
-                    pass
+                # 截断的边播边存缓存一旦发布会被永久回放, 必须比对 Content-Length
+                if expected_len and bytes_written != expected_len:
+                    logger.warning("Stream cache size mismatch (expected=%d actual=%d), discarding: %s", expected_len, bytes_written, cache_tmp)
+                else:
+                    try:
+                        os.replace(cache_tmp, cache_file)
+                    except OSError:
+                        pass
         except (BrokenPipeError, ConnectionResetError):
             return
         except OSError:
             logger.debug("Stream client disconnected", exc_info=True)
             return
+        finally:
+            # 客户端断开/异常中断时清理半截 .part, 避免被 partial-cache 路径回放
+            if cache_tmp and os.path.exists(cache_tmp):
+                with contextlib.suppress(OSError):
+                    os.remove(cache_tmp)
 
     def _handle_play_assets_proxy(self, parsed: urllib.parse.ParseResult):
         """Serve play.qobuz.com assets with local disk cache.

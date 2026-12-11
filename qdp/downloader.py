@@ -1239,10 +1239,20 @@ def _get_extra_proxy(proxy_url, dirn, filename):
     extra_file = os.path.join(dirn, filename)
     if os.path.isfile(extra_file):
         return
+    # 原子写: 直接写最终路径时截断响应会留下半截 cover.jpg/booklet,
+    # 且下次运行 isfile 命中即跳过, 坏资产被永久缓存。
+    tmp_file = extra_file + ".part"
     try:
         response = requests.get(proxy_url, timeout=10)
         response.raise_for_status()
-        with open(extra_file, "wb") as file_obj:
-            file_obj.write(response.content)
+        body = response.content
+        total = int(response.headers.get("Content-Length") or 0)
+        if total and len(body) != total:
+            raise OSError(f"资产大小不匹配: expected={total}, actual={len(body)}")
+        with open(tmp_file, "wb") as file_obj:
+            file_obj.write(body)
+        os.replace(tmp_file, extra_file)
     except (requests.exceptions.RequestException, OSError) as exc:
         logger.warning("Extra asset download failed for %s: %s", extra_file, exc)
+        with contextlib.suppress(OSError):
+            os.remove(tmp_file)
