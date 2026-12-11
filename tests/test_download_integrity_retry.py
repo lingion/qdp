@@ -140,3 +140,33 @@ class SkippedStatsTests(unittest.TestCase):
                 stats = d._run_multithreaded_download([track], tmp, None, False, False, "{tracktitle}")
             self.assertEqual(stats["skipped"], 1, "已存在且校验通过的文件应计跳过")
             self.assertEqual(stats["success"], 0, "跳过不得计入新下载成功")
+
+    def test_skipped_count_survives_retry_rounds(self):
+        """第 1 轮 skipped + 第 2 轮重试成功: skipped 统计不得被后轮覆盖归零。
+
+        复核发现: stats['skipped'] 每轮用当轮 queue_items 重算并直接赋值,
+        第 2 轮 queue_items 只含瞬时失败重试项, 早轮 skipped 计数被清零。
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            d = _make_downloader(tmp, max_retries=2)
+            calls = []
+            lock = threading.Lock()
+
+            def fake_process(item, count, total, meta, dirn, is_multiple, progress, overall_task_id, failed_list, ind_cover, track_fmt):
+                tid = item["id"]
+                with lock:
+                    calls.append(tid)
+                if tid == "skip":
+                    item["_download_status"] = "skipped"
+                    return
+                if calls.count("net") < 2:
+                    failed_list.append({"item": item, "error": "x", "category": "network", "album": "A", "path": tmp, "label": "L"})
+                else:
+                    item["_download_status"] = "downloaded"
+
+            items = [{"id": "skip", "title": "A"}, {"id": "net", "title": "B"}]
+            with patch.object(d, "_process_single_track", side_effect=fake_process), patch("qdp.downloader.time.sleep"):
+                stats = d._run_multithreaded_download(items, tmp, None, False, False, "{tracktitle}")
+            self.assertEqual(stats["skipped"], 1, "早轮 skipped 不得被重试轮覆盖归零")
+            self.assertEqual(stats["success"], 1)
+            self.assertEqual(stats["failed"], 0)
