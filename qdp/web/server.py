@@ -26,6 +26,12 @@ _CONNECTION_WRITE_ERRORS = (BrokenPipeError, ConnectionResetError)
 import requests
 
 from qdp.qopy import Client
+from qdp.exceptions import (
+    AuthenticationError,
+    IneligibleError,
+    InvalidAppIdError,
+    InvalidAppSecretError,
+)
 
 from qdp.accounts import get_active_account, list_accounts, switch_account
 from qdp.config import CONFIG_FILE, load_config_defaults
@@ -331,6 +337,40 @@ def _mask_secret(val: str) -> str:
     if len(val) <= 6:
         return "*" * len(val)
     return val[:2] + "***" + val[-2:]
+
+
+_SECRET_QUERY_KEYS = ("user_auth_token", "password", "request_sig", "app_secret")
+_SECRET_REDACT_RE = re.compile(
+    r"((?:" + "|".join(_SECRET_QUERY_KEYS) + r")\s*[=:]\s*)[^&\s'\"),;]+",
+    re.IGNORECASE,
+)
+
+
+def _redact_secrets(text: str) -> str:
+    """把异常/错误消息里的凭据字段值打码。
+
+    requests 异常字符串带完整上游 URL, user/login 的 query 含
+    user_auth_token/password; 原样回客户端或写日志即凭据泄漏。
+    """
+    if not text:
+        return text
+    return _SECRET_REDACT_RE.sub(lambda m: m.group(1) + "***", str(text))
+
+
+def _domain_api_error(exc: Exception) -> Tuple[int, str, str]:
+    """域异常 → (HTTP 状态, 错误码, 安全消息)。"""
+    if isinstance(exc, AuthenticationError):
+        return 401, "auth_failed", "登录失败：Token 无效或过期，请运行 'qdp -r' 重置凭证"
+    if isinstance(exc, IneligibleError):
+        return 403, "ineligible_account", "账户无有效订阅或不可串流"
+    if isinstance(exc, InvalidAppIdError):
+        return 502, "invalid_app_id", "App ID 无效，请重置凭证或等待自动更新"
+    if isinstance(exc, InvalidAppSecretError):
+        return 502, "invalid_app_secret", "App Secret 已失效，请重置凭证或等待自动更新"
+    return 500, "internal_error", _redact_secrets(str(exc))[:200]
+
+
+_DOMAIN_API_ERRORS = (AuthenticationError, IneligibleError, InvalidAppIdError, InvalidAppSecretError)
 
 
 def _env_value(*names: str) -> str:
@@ -1268,7 +1308,7 @@ class _QDPWebHandler(BaseHTTPRequestHandler):
     def _send_api_error(self, status: int, code: str, message: str, *, details: Optional[dict] = None):
         error = {
             "code": code,
-            "message": message,
+            "message": _redact_secrets(message),
         }
         if details:
             error["details"] = details
@@ -1347,6 +1387,17 @@ class _QDPWebHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _handle_app_api(self, parsed: urllib.parse.ParseResult):
+        """统一域异常闸: Client 抛出的认证/资格/app 凭据异常必须回 JSON
+        错误信封, 而不是穿透 BaseHTTPRequestHandler 把连接直接断掉。
+        覆盖所有端点, 包括 playlist/artist 生成器迭代中途抛出的异常。"""
+        try:
+            self._handle_app_api_inner(parsed)
+        except _DOMAIN_API_ERRORS as exc:
+            status, code, message = _domain_api_error(exc)
+            logger.warning("API %s failed (%s)", parsed.path, code)
+            self._send_api_error(status, code, message)
+
+    def _handle_app_api_inner(self, parsed: urllib.parse.ParseResult):
         qs = urllib.parse.parse_qs(parsed.query or "")
         path = parsed.path
 
@@ -1387,18 +1438,32 @@ class _QDPWebHandler(BaseHTTPRequestHandler):
 
         try:
             client = _get_client()
+        except _DOMAIN_API_ERRORS as exc:
+            status, code, message = _domain_api_error(exc)
+            logger.warning("Failed to initialize web client (%s)", code)
+            self._send_api_error(status, code, message)
+            return
         except (FileNotFoundError, ValueError, requests.exceptions.RequestException) as exc:
-            logger.warning("Failed to initialize web client: %s", exc)
+            logger.warning("Failed to initialize web client: %s", _redact_secrets(str(exc)))
             self._send_api_error(500, "client_init_failed", str(exc)[:200])
             return
 
         if path == "/api/me":
             try:
-                me = client.api_call("user/login", use_token="true", user_id=client.session.headers.get("X-User-Auth-Token") and "" or "", user_auth_token="")
+                defaults = _get_runtime_defaults()
+                me = client.api_call(
+                    "user/login",
+                    use_token="true",
+                    user_id=str(getattr(client, "user_id", "") or defaults.get("user_id", "")),
+                    user_auth_token=str(getattr(client, "uat", "") or defaults.get("user_auth_token", "")),
+                )
+            except _DOMAIN_API_ERRORS as exc:
+                status, code, message = _domain_api_error(exc)
+                self._send_api_error(status, code, message)
+                return
             except (ValueError, requests.exceptions.RequestException) as primary_exc:
-                logger.warning("Primary /api/me call failed, falling back to direct login probe: %s", primary_exc)
+                logger.warning("Primary /api/me call failed, falling back to direct login probe: %s", _redact_secrets(str(primary_exc)))
                 try:
-                    defaults = _get_runtime_defaults()
                     params = {
                         "user_id": defaults.get("user_id", ""),
                         "user_auth_token": defaults.get("user_auth_token", ""),
