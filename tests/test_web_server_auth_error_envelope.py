@@ -121,3 +121,20 @@ class MeProbeParamsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class InvalidQualityEnvelopeTests(unittest.TestCase):
+    def test_track_url_invalid_fmt_returns_400_envelope(self):
+        from qdp.exceptions import InvalidQuality
+        handler, response = _make_handler("/api/track-url?id=42&fmt=8")
+        parsed = server.urllib.parse.urlparse(handler.path)
+
+        class _RaisingClient:
+            def get_track_url(self, *args, **kwargs):
+                raise InvalidQuality("画质 ID 无效")
+
+        with patch.object(server, "_get_client", return_value=_RaisingClient()):
+            server._QDPWebHandler._handle_app_api(handler, parsed)
+        payload = json.loads(handler.wfile.getvalue().decode("utf-8"))
+        self.assertFalse(payload["ok"])
+        self.assertEqual(response["status"], 400)
+        self.assertEqual(payload["error"]["code"], "invalid_quality")

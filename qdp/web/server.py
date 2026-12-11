@@ -32,6 +32,7 @@ from qdp.exceptions import (
     IneligibleError,
     InvalidAppIdError,
     InvalidAppSecretError,
+    InvalidQuality,
 )
 
 from qdp.accounts import get_active_account, list_accounts, switch_account
@@ -350,10 +351,12 @@ def _domain_api_error(exc: Exception) -> Tuple[int, str, str]:
         return 502, "invalid_app_id", "App ID 无效，请重置凭证或等待自动更新"
     if isinstance(exc, InvalidAppSecretError):
         return 502, "invalid_app_secret", "App Secret 已失效，请重置凭证或等待自动更新"
+    if isinstance(exc, InvalidQuality):
+        return 400, "invalid_quality", "画质 ID 无效（可选 5/6/7/27）"
     return 500, "internal_error", _redact_secrets(str(exc))[:200]
 
 
-_DOMAIN_API_ERRORS = (AuthenticationError, IneligibleError, InvalidAppIdError, InvalidAppSecretError)
+_DOMAIN_API_ERRORS = (AuthenticationError, IneligibleError, InvalidAppIdError, InvalidAppSecretError, InvalidQuality)
 
 
 def _env_value(*names: str) -> str:
