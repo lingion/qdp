@@ -9,6 +9,7 @@
 """
 import os
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -94,6 +95,28 @@ class DownloadIntegrityTests(unittest.TestCase):
             self.assertEqual(track.get("_download_status"), "downloaded")
             finals = [n for n in os.listdir(tmp) if n.endswith(".flac")]
             self.assertEqual(len(finals), 1)
+
+
+class OuterRetryBoundaryTests(unittest.TestCase):
+    def test_permanent_failures_not_requeued(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = _make_downloader(tmp, max_retries=3)
+            calls = []
+            lock = threading.Lock()
+
+            def fake_process(item, count, total, meta, dirn, is_multiple, progress, overall_task_id, failed_list, ind_cover, track_fmt):
+                with lock:
+                    calls.append(str(item.get("id")))
+                category = "copyright" if item.get("id") == "bad" else "network"
+                if item.get("id") == "bad" or len([c for c in calls if c == "net"]) < 2:
+                    failed_list.append({"item": item, "error": "x", "category": category, "album": "A", "path": tmp, "label": "L"})
+
+            items = [{"id": "bad", "title": "sample only"}, {"id": "net", "title": "flaky"}]
+            with patch.object(d, "_process_single_track", side_effect=fake_process), patch("qdp.downloader.time.sleep"):
+                stats = d._run_multithreaded_download(items, tmp, None, False, False, "{tracktitle}")
+            self.assertEqual(calls.count("bad"), 1, "copyright 永久失败不得整批重跑")
+            self.assertEqual(stats["invalid"], 1)
+            self.assertEqual(stats["success"], 1, "network 失败重试后成功应计成功")
 
 
 if __name__ == "__main__":

@@ -942,6 +942,7 @@ class Download:
         queue_items = list(tracks or [])
         max_attempts = max(1, self.max_retries + 1)
         failed_list = []
+        permanent_all = []  # 跨轮累积的永久失败, 最终统计不丢
         stats = {"success": 0, "failed": 0, "skipped": 0, "invalid": 0}
         succeeded_ids = set()
         for attempt in range(max_attempts):
@@ -972,11 +973,16 @@ class Download:
             failed_ids = {str(entry["item"].get("id")) for entry in failed_list if entry["item"].get("id") is not None}
             succeeded_ids.update(current_ids - failed_ids)
             stats["failed"] = len(failed_ids)
-            queue_items = [entry["item"] for entry in failed_list]
-            if not failed_list:
+            # 外层重试只重跑瞬时失败(network/proxy/generic/io); copyright/auth/http
+            # 是永久失败, 重跑注定失败还放大上游请求量(试听曲目被重复请求整批轮数)。
+            permanent_entries = [entry for entry in failed_list if entry.get("category") in {"copyright", "auth", "http"}]
+            retryable_entries = [entry for entry in failed_list if entry.get("category") not in {"copyright", "auth", "http"}]
+            permanent_all.extend(permanent_entries)
+            queue_items = [entry["item"] for entry in retryable_entries]
+            if not queue_items or attempt == max_attempts - 1:
+                failed_list = permanent_all + retryable_entries
                 break
-            if attempt < max_attempts - 1:
-                time.sleep(2)
+            time.sleep(2)
         stats["success"] = len(succeeded_ids)
         stats["invalid"], stats["failed"] = self._split_failed_entries(failed_list)
         console.print(f"[{C_DIM}]结果统计: 成功 {stats['success']} / 失败 {stats['failed']} / 跳过 {stats['skipped']} / 无效 {stats['invalid']}[/{C_DIM}]")
