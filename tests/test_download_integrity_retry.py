@@ -121,3 +121,22 @@ class OuterRetryBoundaryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class SkippedStatsTests(unittest.TestCase):
+    def test_existing_valid_file_counted_as_skipped_not_success(self):
+        from tests.test_library_tools import _make_min_flac
+        with tempfile.TemporaryDirectory() as tmp:
+            d = _make_downloader(tmp)
+            _make_min_flac(os.path.join(tmp, "Song.flac"))
+            track = {"id": "t1", "title": "Song", "track_number": 1, "media_number": 1}
+            resolved = {
+                "payload": {"url": "https://cdn.example.com/t1.flac", "bit_depth": 16, "sampling_rate": 44.1},
+                "actual_quality": {"quality_code": 6},
+                "requested_quality": 6,
+                "source_quality": {},
+                "reason": None,
+            }
+            with patch.object(d, "_resolve_track_url_with_fallback", return_value=resolved):
+                stats = d._run_multithreaded_download([track], tmp, None, False, False, "{tracktitle}")
+            self.assertEqual(stats["skipped"], 1, "已存在且校验通过的文件应计跳过")
+            self.assertEqual(stats["success"], 0, "跳过不得计入新下载成功")

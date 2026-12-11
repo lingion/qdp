@@ -973,7 +973,10 @@ class Download:
                             logger.warning("Unexpected worker failure during batch download: %s", exc, exc_info=True)
             current_ids = {str(item.get("id")) for item in queue_items if item.get("id") is not None}
             failed_ids = {str(entry["item"].get("id")) for entry in failed_list if entry["item"].get("id") is not None}
-            succeeded_ids.update(current_ids - failed_ids)
+            # 已存在且校验通过的文件走 _download_status=skipped, 计跳过而非新下载成功
+            skipped_ids = {str(item.get("id")) for item in queue_items if item.get("id") is not None and item.get("_download_status") == "skipped"}
+            succeeded_ids.update(current_ids - failed_ids - skipped_ids)
+            stats["skipped"] = len(skipped_ids)
             stats["failed"] = len(failed_ids)
             # 外层重试只重跑瞬时失败(network/proxy/generic/io); copyright/auth/http
             # 是永久失败, 重跑注定失败还放大上游请求量(试听曲目被重复请求整批轮数)。
