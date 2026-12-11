@@ -16,6 +16,7 @@ import socket
 import threading
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from json import JSONDecodeError
@@ -779,6 +780,80 @@ def _find_audio_cache_candidate(track_id: str, fmt: int, allow_partial: bool = T
         except OSError:
             return None, False
     return None, False
+
+
+_MAX_DOWNLOAD_WORKERS = 6
+
+
+def _fetch_stream_to_file(url: str, save_path: str, timeout: int = 300) -> int:
+    """经本地 /stream 代理下载单个文件: 临时文件 + 大小校验 + 原子替换。
+
+    直接写最终路径时, 连接中断/截断会把半截文件永久留在用户目录;
+    这里失败一律清理 .part, 只有完整下载才 os.replace 成最终文件。
+    """
+    resp = requests.get(url, stream=True, timeout=timeout)
+    resp.raise_for_status()
+    total = int(resp.headers.get("Content-Length") or 0)
+    tmp_path = save_path + ".part"
+    written = 0
+    try:
+        with open(tmp_path, "wb") as fp:
+            for chunk in resp.iter_content(8192):
+                if chunk:
+                    fp.write(chunk)
+                    written += len(chunk)
+        if total and written != total:
+            raise OSError(f"下载大小不匹配: expected={total}, actual={written}")
+        os.replace(tmp_path, save_path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(tmp_path)
+        raise
+    return written
+
+
+def _download_tracks_concurrent(client, base: str, track_ids: list, dest_dir: str, fmt: int, workers: int = 3) -> dict:
+    """并发下载一组曲目到 dest_dir, 文件名保留原始列表序号前缀。
+
+    单曲失败(URL 解析/网络/截断)只记入 failed, 不阻塞其余曲目。
+    workers 收敛到 [1, _MAX_DOWNLOAD_WORKERS], 防止前端传任意大值打爆上游。
+    """
+    ids = [str(t) for t in (track_ids or []) if t]
+    if not ids:
+        return {"downloaded": 0, "failed": []}
+    max_workers = max(1, min(_MAX_DOWNLOAD_WORKERS, int(workers or 1), len(ids)))
+    failed = []
+    lock = threading.Lock()
+
+    def _one(index: int, tid: str):
+        info = client.get_track_url(tid, fmt)
+        raw_url = (info or {}).get("url")
+        if not raw_url:
+            raise ValueError("missing upstream url")
+        try:
+            meta = client.get_track_meta(tid)
+            filename = f"{index + 1:02d} - {_download_filename_for_track(meta, fmt)}"
+        except Exception:
+            filename = f"{index + 1:02d} - track_{tid}{_download_extension_for_fmt(fmt)}"
+        stream_url = (
+            "/stream?url=" + urllib.parse.quote(raw_url, safe="")
+            + "&track_id=" + urllib.parse.quote(tid, safe="")
+            + "&fmt=" + str(fmt)
+            + "&filename=" + urllib.parse.quote(filename, safe="")
+        )
+        _fetch_stream_to_file(base + stream_url, os.path.join(dest_dir, filename))
+
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = {executor.submit(_one, i, tid): tid for i, tid in enumerate(ids)}
+        for future in as_completed(futures):
+            tid = futures[future]
+            try:
+                future.result()
+            except Exception as exc:
+                logger.warning("Failed to download track %s: %s", tid, _redact_secrets(str(exc)))
+                with lock:
+                    failed.append(tid)
+    return {"downloaded": len(ids) - len(failed), "failed": failed}
 
 
 def _prime_audio_cache(track_id: str, fmt: int, upstream_url: str) -> None:
@@ -1866,11 +1941,7 @@ class _QDPWebHandler(BaseHTTPRequestHandler):
                     # Use local /stream proxy to bypass Akamai direct blocks
                     stream_url = "/stream?url=" + urllib.parse.quote(raw_url, safe="") + "&track_id=" + urllib.parse.quote(str(tid), safe="") + "&fmt=" + str(fmt) + "&filename=" + urllib.parse.quote(filename, safe="")
                     base = "http://127.0.0.1:" + str(self.server.server_address[1])
-                    resp = requests.get(base + stream_url, stream=True, timeout=300)
-                    resp.raise_for_status()
-                    with open(save_path, "wb") as f:
-                        for chunk in resp.iter_content(8192):
-                            f.write(chunk)
+                    _fetch_stream_to_file(base + stream_url, save_path)
                     self._send_api_success({"path": save_path, "filename": filename})
                 elif dl_type == "album":
                     album_meta = client.get_album_meta(tid)
@@ -1887,31 +1958,9 @@ class _QDPWebHandler(BaseHTTPRequestHandler):
                     album_dir = os.path.join(dl_path, album_name)
                     os.makedirs(album_dir, exist_ok=True)
                     base = "http://127.0.0.1:" + str(self.server.server_address[1])
-                    for i, trk in enumerate(tracks):
-                        trk_id = trk.get("id")
-                        if not trk_id:
-                            continue
-                        try:
-                            trk_url_info = client.get_track_url(str(trk_id), fmt)
-                            trk_raw_url = (trk_url_info or {}).get("url")
-                            if not trk_raw_url:
-                                continue
-                            try:
-                                trk_meta = client.get_track_meta(str(trk_id))
-                                trk_filename = f"{i+1:02d} - {_download_filename_for_track(trk_meta, fmt)}"
-                            except Exception:
-                                trk_filename = f"{i+1:02d} - track_{trk_id}{_download_extension_for_fmt(fmt)}"
-                            trk_save = os.path.join(album_dir, trk_filename)
-                            trk_stream_url = "/stream?url=" + urllib.parse.quote(trk_raw_url, safe="") + "&track_id=" + urllib.parse.quote(str(trk_id), safe="") + "&fmt=" + str(fmt) + "&filename=" + urllib.parse.quote(trk_filename, safe="")
-                            base = "http://127.0.0.1:" + str(self.server.server_address[1])
-                            r = requests.get(base + trk_stream_url, stream=True, timeout=300)
-                            r.raise_for_status()
-                            with open(trk_save, "wb") as f:
-                                for chunk in r.iter_content(8192):
-                                    f.write(chunk)
-                        except Exception as e:
-                            logger.warning("Failed to download album track %s: %s", trk_id, e)
-                    self._send_api_success({"path": album_dir, "filename": album_name})
+                    album_track_ids = [str(trk.get("id")) for trk in tracks if trk.get("id")]
+                    result = _download_tracks_concurrent(client, base, album_track_ids, album_dir, fmt, workers=workers)
+                    self._send_api_success({"path": album_dir, "filename": album_name, "downloaded": result["downloaded"], "failed": result["failed"]})
                 elif dl_type == "playlist":
                     raw_tracks = post_data.get("tracks") or post_data.get("tracks_ids") or []
                     if not isinstance(raw_tracks, list):
@@ -1929,27 +1978,8 @@ class _QDPWebHandler(BaseHTTPRequestHandler):
                     pl_dir = os.path.join(dl_path, f"playlist_{tid}")
                     os.makedirs(pl_dir, exist_ok=True)
                     base = "http://127.0.0.1:" + str(self.server.server_address[1])
-                    for i, trk_id in enumerate(track_ids):
-                        try:
-                            trk_url_info = client.get_track_url(str(trk_id), fmt)
-                            trk_raw_url = (trk_url_info or {}).get("url")
-                            if not trk_raw_url:
-                                continue
-                            try:
-                                trk_meta = client.get_track_meta(str(trk_id))
-                                trk_filename = f"{i+1:02d} - {_download_filename_for_track(trk_meta, fmt)}"
-                            except Exception:
-                                trk_filename = f"{i+1:02d} - track_{trk_id}{_download_extension_for_fmt(fmt)}"
-                            trk_save = os.path.join(pl_dir, trk_filename)
-                            pl_stream_url = "/stream?url=" + urllib.parse.quote(trk_raw_url, safe="") + "&track_id=" + urllib.parse.quote(str(trk_id), safe="") + "&fmt=" + str(fmt) + "&filename=" + urllib.parse.quote(trk_filename, safe="")
-                            r = requests.get(base + pl_stream_url, stream=True, timeout=300)
-                            r.raise_for_status()
-                            with open(trk_save, "wb") as f:
-                                for chunk in r.iter_content(8192):
-                                    f.write(chunk)
-                        except Exception as e:
-                            logger.warning("Failed to download playlist track %s: %s", trk_id, e)
-                    self._send_api_success({"path": pl_dir})
+                    result = _download_tracks_concurrent(client, base, track_ids, pl_dir, fmt, workers=workers)
+                    self._send_api_success({"path": pl_dir, "downloaded": result["downloaded"], "failed": result["failed"]})
                 else:
                     self._send_api_error(400, "invalid_type", f"unsupported type: {dl_type}")
             except requests.exceptions.RequestException as exc:
