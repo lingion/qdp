@@ -39,7 +39,7 @@ from qdp.integrity import (
     make_track_label,
 )
 from qdp.sidecar import build_album_sidecar_payload, load_sidecar, summarize_quality_from_tracks, write_sidecar
-from qdp.utils import format_proxy_url
+from qdp.utils import format_proxy_url, redact_secrets
 
 DEFAULT_FOLDER = "{artist} - {album} ({year})"
 DEFAULT_TRACK = "{artist} - {tracktitle} [{bit_depth}B-{sampling_rate}kHz]"
@@ -473,7 +473,8 @@ class Download:
                 return result
             except (DownloadPipelineError, InvalidAppSecretError, NonStreamable, requests.exceptions.RequestException, ValueError, TypeError, KeyError) as exc:
                 category = self._classify_retryable_error(exc)
-                attempts.append({"quality": candidate_quality, "category": category, "error": str(exc)})
+                safe_error = redact_secrets(str(exc))
+                attempts.append({"quality": candidate_quality, "category": category, "error": safe_error})
                 log_level = logging.WARNING if category in {"auth", "copyright"} else logging.INFO
                 logger.log(
                     log_level,
@@ -481,7 +482,7 @@ class Download:
                     track_id,
                     candidate_quality,
                     category,
-                    exc,
+                    safe_error,
                 )
                 # Auth/copyright are not worth retrying other qualities.
                 if category in {"auth", "copyright"}:
@@ -589,9 +590,10 @@ class Download:
                 self._process_real_track(item, count, total_items, meta, dirn, is_multiple, progress, task_id, ind_cover, track_fmt)
         except Exception as exc:
             album_name = item.get("album", {}).get("title") or (meta or {}).get("title") or "Unknown Album"
-            failed_list.append({"item": item, "error": str(exc), "category": self._classify_retryable_error(exc), "album": album_name, "path": item.get("_manual_dir", dirn), "label": make_track_label(item)})
-            logger.warning("Track failed: %s (%s)", display_title, exc)
-            progress.console.print(f"[{C_ERR}]失败 {display_name}: {exc}[/{C_ERR}]")
+            safe_error = redact_secrets(str(exc))
+            failed_list.append({"item": item, "error": safe_error, "category": self._classify_retryable_error(exc), "album": album_name, "path": item.get("_manual_dir", dirn), "label": make_track_label(item)})
+            logger.warning("Track failed: %s (%s)", display_title, safe_error)
+            progress.console.print(f"[{C_ERR}]失败 {display_name}: {safe_error}[/{C_ERR}]")
         finally:
             progress.update(overall_task_id, advance=1)
             progress.remove_task(task_id)

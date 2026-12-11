@@ -37,7 +37,7 @@ from qdp.exceptions import (
 from qdp.accounts import get_active_account, list_accounts, switch_account
 from qdp.config import CONFIG_FILE, load_config_defaults
 from qdp.web import __version__ as WEB_PLAYER_VERSION
-from qdp.utils import get_active_proxy
+from qdp.utils import get_active_proxy, redact_secrets as _redact_secrets
 
 _ASSET_CACHE_ROOT = os.path.join(os.path.dirname(__file__), "cache-assets")
 _AUDIO_CACHE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "cache"))
@@ -338,24 +338,6 @@ def _mask_secret(val: str) -> str:
     if len(val) <= 6:
         return "*" * len(val)
     return val[:2] + "***" + val[-2:]
-
-
-_SECRET_QUERY_KEYS = ("user_auth_token", "password", "request_sig", "app_secret")
-_SECRET_REDACT_RE = re.compile(
-    r"((?:" + "|".join(_SECRET_QUERY_KEYS) + r")\s*[=:]\s*)[^&\s'\"),;]+",
-    re.IGNORECASE,
-)
-
-
-def _redact_secrets(text: str) -> str:
-    """把异常/错误消息里的凭据字段值打码。
-
-    requests 异常字符串带完整上游 URL, user/login 的 query 含
-    user_auth_token/password; 原样回客户端或写日志即凭据泄漏。
-    """
-    if not text:
-        return text
-    return _SECRET_REDACT_RE.sub(lambda m: m.group(1) + "***", str(text))
 
 
 def _domain_api_error(exc: Exception) -> Tuple[int, str, str]:
