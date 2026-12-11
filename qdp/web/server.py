@@ -866,6 +866,10 @@ def _cache_set(bucket: str, entity_id: str, value: dict):
 
 
 def _get_client() -> Client:
+    # 显式离线模式: 测试/无网环境下禁止任何上游登录与凭据爬取,
+    # API 端点统一回 auth_failed 信封而不是发起真实网络请求。
+    if _bool_from_value(_env_value("QDP_WEB_OFFLINE"), default=False):
+        raise AuthenticationError("离线模式 (QDP_WEB_OFFLINE=1)：跳过上游登录")
     defaults = _get_runtime_defaults()
     key = _client_cache_key(defaults)
     with _CLIENT_CACHE_LOCK:
