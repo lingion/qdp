@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/lingion/qdp/releases"><img src="https://img.shields.io/badge/qdp-114.0.1-65d6a2?style=flat-square" alt="qdp version 114.0.1"></a>
+  <a href="https://github.com/lingion/qdp/releases"><img src="https://img.shields.io/badge/qdp-114.1.0-65d6a2?style=flat-square" alt="qdp version 114.1.0"></a>
   <img src="https://img.shields.io/github/stars/lingion/qdp?style=flat-square&logo=github" alt="Stars">
   <img src="https://img.shields.io/github/downloads/lingion/qdp/total?style=flat-square&label=downloads" alt="Downloads">
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-4c9aff?style=flat-square" alt="Platforms">
@@ -156,7 +156,7 @@ qdp -st "track name"    # search tracks
 qdp "https://www.qobuz.com/album/xxxxx"  # download from URL
 qdp update              # one-click update: git sync main + pip reinstall
 qdp update --check      # check for new version only, no changes
-qdp --version            # show version (114.0.1)
+qdp --version            # show version (114.1.0)
 qdp --help               # show help (works without config)
 ```
 
