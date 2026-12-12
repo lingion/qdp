@@ -251,6 +251,7 @@ class Client:
         else:
             self.label = parameters.get("short_label", "Unknown")
         self.uat = usr_info.get("user_auth_token")
+        self.user_id = user.get("id") or user_id
         self.session.headers.update({"X-User-Auth-Token": self.uat})
         sub = user.get("subscription")
         if sub and sub.get("end_date"):

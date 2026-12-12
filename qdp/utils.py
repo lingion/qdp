@@ -33,6 +33,25 @@ def reset_proxy_cycle():
         _PROXY_CURSOR = 0
 
 
+_SECRET_QUERY_KEYS = ("user_auth_token", "password", "request_sig", "app_secret")
+_SECRET_REDACT_RE = re.compile(
+    r"((?:" + "|".join(_SECRET_QUERY_KEYS) + r")\s*[=:]\s*)[^&\s'\"),;]+",
+    re.IGNORECASE,
+)
+
+
+def redact_secrets(text):
+    """把异常/错误消息里的凭据字段值打码。
+
+    requests 异常字符串带完整上游 URL: user/login 的 query 含
+    user_auth_token/password, getFileUrl 含 request_sig; 原样写日志、
+    失败列表或回客户端即凭据泄漏。web 与 downloader 共用本实现。
+    """
+    if not text:
+        return text
+    return _SECRET_REDACT_RE.sub(lambda m: m.group(1) + "***", str(text))
+
+
 def get_config_path():
     if os.name == "nt":
         appdata = os.environ.get("APPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Roaming")

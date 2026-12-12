@@ -14,15 +14,29 @@ import qdp.metadata as metadata
 from qdp.downloader import Download
 
 
+def _flac_body():
+    # 下载完整性闸落地后, 假响应体必须是可被 mutagen 解析的真实 FLAC,
+    # 垃圾字节会被正确拒绝(见 test_download_integrity_retry)。
+    from tests.test_library_tools import _make_min_flac
+    with tempfile.TemporaryDirectory() as tmp:
+        path = f"{tmp}/fixture.flac"
+        _make_min_flac(path)
+        with open(path, "rb") as fp:
+            return fp.read()
+
+
 class _FakeResponse:
     status_code = 200
-    headers = {"content-length": "4"}
+
+    def __init__(self):
+        self._body = _flac_body()
+        self.headers = {"content-length": str(len(self._body))}
 
     def raise_for_status(self):
         pass
 
     def iter_content(self, chunk_size=32768):
-        yield b"data"
+        yield self._body
 
 
 class EmbedArtWiringTests(unittest.TestCase):

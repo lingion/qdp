@@ -16,6 +16,7 @@ import socket
 import threading
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from json import JSONDecodeError
@@ -26,11 +27,18 @@ _CONNECTION_WRITE_ERRORS = (BrokenPipeError, ConnectionResetError)
 import requests
 
 from qdp.qopy import Client
+from qdp.exceptions import (
+    AuthenticationError,
+    IneligibleError,
+    InvalidAppIdError,
+    InvalidAppSecretError,
+    InvalidQuality,
+)
 
 from qdp.accounts import get_active_account, list_accounts, switch_account
 from qdp.config import CONFIG_FILE, load_config_defaults
 from qdp.web import __version__ as WEB_PLAYER_VERSION
-from qdp.utils import get_active_proxy
+from qdp.utils import get_active_proxy, redact_secrets as _redact_secrets
 
 _ASSET_CACHE_ROOT = os.path.join(os.path.dirname(__file__), "cache-assets")
 _AUDIO_CACHE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "cache"))
@@ -331,6 +339,24 @@ def _mask_secret(val: str) -> str:
     if len(val) <= 6:
         return "*" * len(val)
     return val[:2] + "***" + val[-2:]
+
+
+def _domain_api_error(exc: Exception) -> Tuple[int, str, str]:
+    """域异常 → (HTTP 状态, 错误码, 安全消息)。"""
+    if isinstance(exc, AuthenticationError):
+        return 401, "auth_failed", "登录失败：Token 无效或过期，请运行 'qdp -r' 重置凭证"
+    if isinstance(exc, IneligibleError):
+        return 403, "ineligible_account", "账户无有效订阅或不可串流"
+    if isinstance(exc, InvalidAppIdError):
+        return 502, "invalid_app_id", "App ID 无效，请重置凭证或等待自动更新"
+    if isinstance(exc, InvalidAppSecretError):
+        return 502, "invalid_app_secret", "App Secret 已失效，请重置凭证或等待自动更新"
+    if isinstance(exc, InvalidQuality):
+        return 400, "invalid_quality", "画质 ID 无效（可选 5/6/7/27）"
+    return 500, "internal_error", _redact_secrets(str(exc))[:200]
+
+
+_DOMAIN_API_ERRORS = (AuthenticationError, IneligibleError, InvalidAppIdError, InvalidAppSecretError, InvalidQuality)
 
 
 def _env_value(*names: str) -> str:
@@ -741,6 +767,80 @@ def _find_audio_cache_candidate(track_id: str, fmt: int, allow_partial: bool = T
     return None, False
 
 
+_MAX_DOWNLOAD_WORKERS = 6
+
+
+def _fetch_stream_to_file(url: str, save_path: str, timeout: int = 300) -> int:
+    """经本地 /stream 代理下载单个文件: 临时文件 + 大小校验 + 原子替换。
+
+    直接写最终路径时, 连接中断/截断会把半截文件永久留在用户目录;
+    这里失败一律清理 .part, 只有完整下载才 os.replace 成最终文件。
+    """
+    resp = requests.get(url, stream=True, timeout=timeout)
+    resp.raise_for_status()
+    total = int(resp.headers.get("Content-Length") or 0)
+    tmp_path = save_path + ".part"
+    written = 0
+    try:
+        with open(tmp_path, "wb") as fp:
+            for chunk in resp.iter_content(8192):
+                if chunk:
+                    fp.write(chunk)
+                    written += len(chunk)
+        if total and written != total:
+            raise OSError(f"下载大小不匹配: expected={total}, actual={written}")
+        os.replace(tmp_path, save_path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(tmp_path)
+        raise
+    return written
+
+
+def _download_tracks_concurrent(client, base: str, track_ids: list, dest_dir: str, fmt: int, workers: int = 3) -> dict:
+    """并发下载一组曲目到 dest_dir, 文件名保留原始列表序号前缀。
+
+    单曲失败(URL 解析/网络/截断)只记入 failed, 不阻塞其余曲目。
+    workers 收敛到 [1, _MAX_DOWNLOAD_WORKERS], 防止前端传任意大值打爆上游。
+    """
+    ids = [str(t) for t in (track_ids or []) if t]
+    if not ids:
+        return {"downloaded": 0, "failed": []}
+    max_workers = max(1, min(_MAX_DOWNLOAD_WORKERS, int(workers or 1), len(ids)))
+    failed = []
+    lock = threading.Lock()
+
+    def _one(index: int, tid: str):
+        info = client.get_track_url(tid, fmt)
+        raw_url = (info or {}).get("url")
+        if not raw_url:
+            raise ValueError("missing upstream url")
+        try:
+            meta = client.get_track_meta(tid)
+            filename = f"{index + 1:02d} - {_download_filename_for_track(meta, fmt)}"
+        except Exception:
+            filename = f"{index + 1:02d} - track_{tid}{_download_extension_for_fmt(fmt)}"
+        stream_url = (
+            "/stream?url=" + urllib.parse.quote(raw_url, safe="")
+            + "&track_id=" + urllib.parse.quote(tid, safe="")
+            + "&fmt=" + str(fmt)
+            + "&filename=" + urllib.parse.quote(filename, safe="")
+        )
+        _fetch_stream_to_file(base + stream_url, os.path.join(dest_dir, filename))
+
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = {executor.submit(_one, i, tid): tid for i, tid in enumerate(ids)}
+        for future in as_completed(futures):
+            tid = futures[future]
+            try:
+                future.result()
+            except Exception as exc:
+                logger.warning("Failed to download track %s: %s", tid, _redact_secrets(str(exc)))
+                with lock:
+                    failed.append(tid)
+    return {"downloaded": len(ids) - len(failed), "failed": failed}
+
+
 def _prime_audio_cache(track_id: str, fmt: int, upstream_url: str) -> None:
     cache_file = _audio_cache_file(track_id, fmt, upstream_url)
     if not track_id or not upstream_url or os.path.isfile(cache_file):
@@ -756,6 +856,7 @@ def _prime_audio_cache(track_id: str, fmt: int, upstream_url: str) -> None:
             os.makedirs(os.path.dirname(cache_file), exist_ok=True)
             r = requests.get(upstream_url, headers={"User-Agent": _get_user_agent()}, stream=True, timeout=60)
             r.raise_for_status()
+            expected = int(r.headers.get("Content-Length") or 0)
             total = 0
             with open(cache_tmp, 'wb') as fp:
                 for chunk in r.iter_content(chunk_size=1024 * 64):
@@ -765,6 +866,9 @@ def _prime_audio_cache(track_id: str, fmt: int, upstream_url: str) -> None:
                     total += len(chunk)
                     if total > _MAX_STREAM_BYTES:
                         raise OSError("stream exceeded cache limit")
+            # 截断的预热缓存一旦发布会被永久回放, 必须比对 Content-Length
+            if expected and total != expected:
+                raise OSError(f"cache size mismatch: expected={expected}, actual={total}")
             os.replace(cache_tmp, cache_file)
             logger.info("Primed audio cache for track %s fmt %s -> %s", track_id, fmt, cache_file)
         except Exception as exc:
@@ -826,6 +930,10 @@ def _cache_set(bucket: str, entity_id: str, value: dict):
 
 
 def _get_client() -> Client:
+    # 显式离线模式: 测试/无网环境下禁止任何上游登录与凭据爬取,
+    # API 端点统一回 auth_failed 信封而不是发起真实网络请求。
+    if _bool_from_value(_env_value("QDP_WEB_OFFLINE"), default=False):
+        raise AuthenticationError("离线模式 (QDP_WEB_OFFLINE=1)：跳过上游登录")
     defaults = _get_runtime_defaults()
     key = _client_cache_key(defaults)
     with _CLIENT_CACHE_LOCK:
@@ -1268,7 +1376,7 @@ class _QDPWebHandler(BaseHTTPRequestHandler):
     def _send_api_error(self, status: int, code: str, message: str, *, details: Optional[dict] = None):
         error = {
             "code": code,
-            "message": message,
+            "message": _redact_secrets(message),
         }
         if details:
             error["details"] = details
@@ -1347,6 +1455,17 @@ class _QDPWebHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _handle_app_api(self, parsed: urllib.parse.ParseResult):
+        """统一域异常闸: Client 抛出的认证/资格/app 凭据异常必须回 JSON
+        错误信封, 而不是穿透 BaseHTTPRequestHandler 把连接直接断掉。
+        覆盖所有端点, 包括 playlist/artist 生成器迭代中途抛出的异常。"""
+        try:
+            self._handle_app_api_inner(parsed)
+        except _DOMAIN_API_ERRORS as exc:
+            status, code, message = _domain_api_error(exc)
+            logger.warning("API %s failed (%s)", parsed.path, code)
+            self._send_api_error(status, code, message)
+
+    def _handle_app_api_inner(self, parsed: urllib.parse.ParseResult):
         qs = urllib.parse.parse_qs(parsed.query or "")
         path = parsed.path
 
@@ -1387,18 +1506,32 @@ class _QDPWebHandler(BaseHTTPRequestHandler):
 
         try:
             client = _get_client()
+        except _DOMAIN_API_ERRORS as exc:
+            status, code, message = _domain_api_error(exc)
+            logger.warning("Failed to initialize web client (%s)", code)
+            self._send_api_error(status, code, message)
+            return
         except (FileNotFoundError, ValueError, requests.exceptions.RequestException) as exc:
-            logger.warning("Failed to initialize web client: %s", exc)
+            logger.warning("Failed to initialize web client: %s", _redact_secrets(str(exc)))
             self._send_api_error(500, "client_init_failed", str(exc)[:200])
             return
 
         if path == "/api/me":
             try:
-                me = client.api_call("user/login", use_token="true", user_id=client.session.headers.get("X-User-Auth-Token") and "" or "", user_auth_token="")
+                defaults = _get_runtime_defaults()
+                me = client.api_call(
+                    "user/login",
+                    use_token="true",
+                    user_id=str(getattr(client, "user_id", "") or defaults.get("user_id", "")),
+                    user_auth_token=str(getattr(client, "uat", "") or defaults.get("user_auth_token", "")),
+                )
+            except _DOMAIN_API_ERRORS as exc:
+                status, code, message = _domain_api_error(exc)
+                self._send_api_error(status, code, message)
+                return
             except (ValueError, requests.exceptions.RequestException) as primary_exc:
-                logger.warning("Primary /api/me call failed, falling back to direct login probe: %s", primary_exc)
+                logger.warning("Primary /api/me call failed, falling back to direct login probe: %s", _redact_secrets(str(primary_exc)))
                 try:
-                    defaults = _get_runtime_defaults()
                     params = {
                         "user_id": defaults.get("user_id", ""),
                         "user_auth_token": defaults.get("user_auth_token", ""),
@@ -1797,11 +1930,7 @@ class _QDPWebHandler(BaseHTTPRequestHandler):
                     # Use local /stream proxy to bypass Akamai direct blocks
                     stream_url = "/stream?url=" + urllib.parse.quote(raw_url, safe="") + "&track_id=" + urllib.parse.quote(str(tid), safe="") + "&fmt=" + str(fmt) + "&filename=" + urllib.parse.quote(filename, safe="")
                     base = "http://127.0.0.1:" + str(self.server.server_address[1])
-                    resp = requests.get(base + stream_url, stream=True, timeout=300)
-                    resp.raise_for_status()
-                    with open(save_path, "wb") as f:
-                        for chunk in resp.iter_content(8192):
-                            f.write(chunk)
+                    _fetch_stream_to_file(base + stream_url, save_path)
                     self._send_api_success({"path": save_path, "filename": filename})
                 elif dl_type == "album":
                     album_meta = client.get_album_meta(tid)
@@ -1818,31 +1947,9 @@ class _QDPWebHandler(BaseHTTPRequestHandler):
                     album_dir = os.path.join(dl_path, album_name)
                     os.makedirs(album_dir, exist_ok=True)
                     base = "http://127.0.0.1:" + str(self.server.server_address[1])
-                    for i, trk in enumerate(tracks):
-                        trk_id = trk.get("id")
-                        if not trk_id:
-                            continue
-                        try:
-                            trk_url_info = client.get_track_url(str(trk_id), fmt)
-                            trk_raw_url = (trk_url_info or {}).get("url")
-                            if not trk_raw_url:
-                                continue
-                            try:
-                                trk_meta = client.get_track_meta(str(trk_id))
-                                trk_filename = f"{i+1:02d} - {_download_filename_for_track(trk_meta, fmt)}"
-                            except Exception:
-                                trk_filename = f"{i+1:02d} - track_{trk_id}{_download_extension_for_fmt(fmt)}"
-                            trk_save = os.path.join(album_dir, trk_filename)
-                            trk_stream_url = "/stream?url=" + urllib.parse.quote(trk_raw_url, safe="") + "&track_id=" + urllib.parse.quote(str(trk_id), safe="") + "&fmt=" + str(fmt) + "&filename=" + urllib.parse.quote(trk_filename, safe="")
-                            base = "http://127.0.0.1:" + str(self.server.server_address[1])
-                            r = requests.get(base + trk_stream_url, stream=True, timeout=300)
-                            r.raise_for_status()
-                            with open(trk_save, "wb") as f:
-                                for chunk in r.iter_content(8192):
-                                    f.write(chunk)
-                        except Exception as e:
-                            logger.warning("Failed to download album track %s: %s", trk_id, e)
-                    self._send_api_success({"path": album_dir, "filename": album_name})
+                    album_track_ids = [str(trk.get("id")) for trk in tracks if trk.get("id")]
+                    result = _download_tracks_concurrent(client, base, album_track_ids, album_dir, fmt, workers=workers)
+                    self._send_api_success({"path": album_dir, "filename": album_name, "downloaded": result["downloaded"], "failed": result["failed"]})
                 elif dl_type == "playlist":
                     raw_tracks = post_data.get("tracks") or post_data.get("tracks_ids") or []
                     if not isinstance(raw_tracks, list):
@@ -1860,27 +1967,8 @@ class _QDPWebHandler(BaseHTTPRequestHandler):
                     pl_dir = os.path.join(dl_path, f"playlist_{tid}")
                     os.makedirs(pl_dir, exist_ok=True)
                     base = "http://127.0.0.1:" + str(self.server.server_address[1])
-                    for i, trk_id in enumerate(track_ids):
-                        try:
-                            trk_url_info = client.get_track_url(str(trk_id), fmt)
-                            trk_raw_url = (trk_url_info or {}).get("url")
-                            if not trk_raw_url:
-                                continue
-                            try:
-                                trk_meta = client.get_track_meta(str(trk_id))
-                                trk_filename = f"{i+1:02d} - {_download_filename_for_track(trk_meta, fmt)}"
-                            except Exception:
-                                trk_filename = f"{i+1:02d} - track_{trk_id}{_download_extension_for_fmt(fmt)}"
-                            trk_save = os.path.join(pl_dir, trk_filename)
-                            pl_stream_url = "/stream?url=" + urllib.parse.quote(trk_raw_url, safe="") + "&track_id=" + urllib.parse.quote(str(trk_id), safe="") + "&fmt=" + str(fmt) + "&filename=" + urllib.parse.quote(trk_filename, safe="")
-                            r = requests.get(base + pl_stream_url, stream=True, timeout=300)
-                            r.raise_for_status()
-                            with open(trk_save, "wb") as f:
-                                for chunk in r.iter_content(8192):
-                                    f.write(chunk)
-                        except Exception as e:
-                            logger.warning("Failed to download playlist track %s: %s", trk_id, e)
-                    self._send_api_success({"path": pl_dir})
+                    result = _download_tracks_concurrent(client, base, track_ids, pl_dir, fmt, workers=workers)
+                    self._send_api_success({"path": pl_dir, "downloaded": result["downloaded"], "failed": result["failed"]})
                 else:
                     self._send_api_error(400, "invalid_type", f"unsupported type: {dl_type}")
             except requests.exceptions.RequestException as exc:
@@ -2159,9 +2247,10 @@ class _QDPWebHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache")
         self.end_headers()
 
+        cache_tmp = None
+        expected_len = int(r.headers.get("Content-Length") or 0) if r.status_code == 200 else 0
         try:
             bytes_written = 0
-            cache_tmp = None
             cache_fp = None
             if cache_file and not rng and r.status_code == 200:
                 try:
@@ -2185,15 +2274,24 @@ class _QDPWebHandler(BaseHTTPRequestHandler):
             if cache_fp:
                 cache_fp.close()
                 cache_fp = None
-                try:
-                    os.replace(cache_tmp, cache_file)
-                except OSError:
-                    pass
+                # 截断的边播边存缓存一旦发布会被永久回放, 必须比对 Content-Length
+                if expected_len and bytes_written != expected_len:
+                    logger.warning("Stream cache size mismatch (expected=%d actual=%d), discarding: %s", expected_len, bytes_written, cache_tmp)
+                else:
+                    try:
+                        os.replace(cache_tmp, cache_file)
+                    except OSError:
+                        pass
         except (BrokenPipeError, ConnectionResetError):
             return
         except OSError:
             logger.debug("Stream client disconnected", exc_info=True)
             return
+        finally:
+            # 客户端断开/异常中断时清理半截 .part, 避免被 partial-cache 路径回放
+            if cache_tmp and os.path.exists(cache_tmp):
+                with contextlib.suppress(OSError):
+                    os.remove(cache_tmp)
 
     def _handle_play_assets_proxy(self, parsed: urllib.parse.ParseResult):
         """Serve play.qobuz.com assets with local disk cache.

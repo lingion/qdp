@@ -77,8 +77,8 @@ def _embed_flac_img(root_dir, audio: FLAC, final_name):
         return
 
     try:
-        if os.getsize(cover_image) > FLAC_MAX_BLOCKSIZE:
-            return 
+        if os.path.getsize(cover_image) > FLAC_MAX_BLOCKSIZE:
+            return
         image = Picture()
         image.type = 3
         image.mime = "image/jpeg"

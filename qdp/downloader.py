@@ -1,3 +1,4 @@
+import contextlib
 import hashlib
 import json
 import logging
@@ -38,7 +39,7 @@ from qdp.integrity import (
     make_track_label,
 )
 from qdp.sidecar import build_album_sidecar_payload, load_sidecar, summarize_quality_from_tracks, write_sidecar
-from qdp.utils import format_proxy_url
+from qdp.utils import format_proxy_url, redact_secrets
 
 DEFAULT_FOLDER = "{artist} - {album} ({year})"
 DEFAULT_TRACK = "{artist} - {tracktitle} [{bit_depth}B-{sampling_rate}kHz]"
@@ -472,7 +473,8 @@ class Download:
                 return result
             except (DownloadPipelineError, InvalidAppSecretError, NonStreamable, requests.exceptions.RequestException, ValueError, TypeError, KeyError) as exc:
                 category = self._classify_retryable_error(exc)
-                attempts.append({"quality": candidate_quality, "category": category, "error": str(exc)})
+                safe_error = redact_secrets(str(exc))
+                attempts.append({"quality": candidate_quality, "category": category, "error": safe_error})
                 log_level = logging.WARNING if category in {"auth", "copyright"} else logging.INFO
                 logger.log(
                     log_level,
@@ -480,7 +482,7 @@ class Download:
                     track_id,
                     candidate_quality,
                     category,
-                    exc,
+                    safe_error,
                 )
                 # Auth/copyright are not worth retrying other qualities.
                 if category in {"auth", "copyright"}:
@@ -588,9 +590,10 @@ class Download:
                 self._process_real_track(item, count, total_items, meta, dirn, is_multiple, progress, task_id, ind_cover, track_fmt)
         except Exception as exc:
             album_name = item.get("album", {}).get("title") or (meta or {}).get("title") or "Unknown Album"
-            failed_list.append({"item": item, "error": str(exc), "category": self._classify_retryable_error(exc), "album": album_name, "path": item.get("_manual_dir", dirn), "label": make_track_label(item)})
-            logger.warning("Track failed: %s (%s)", display_title, exc)
-            progress.console.print(f"[{C_ERR}]失败 {display_name}: {exc}[/{C_ERR}]")
+            safe_error = redact_secrets(str(exc))
+            failed_list.append({"item": item, "error": safe_error, "category": self._classify_retryable_error(exc), "album": album_name, "path": item.get("_manual_dir", dirn), "label": make_track_label(item)})
+            logger.warning("Track failed: %s (%s)", display_title, safe_error)
+            progress.console.print(f"[{C_ERR}]失败 {display_name}: {safe_error}[/{C_ERR}]")
         finally:
             progress.update(overall_task_id, advance=1)
             progress.remove_task(task_id)
@@ -941,8 +944,10 @@ class Download:
         queue_items = list(tracks or [])
         max_attempts = max(1, self.max_retries + 1)
         failed_list = []
+        permanent_all = []  # 跨轮累积的永久失败, 最终统计不丢
         stats = {"success": 0, "failed": 0, "skipped": 0, "invalid": 0}
         succeeded_ids = set()
+        skipped_all_ids = set()  # 跨轮累积的跳过集合, 重试轮不得清零早轮 skipped
         for attempt in range(max_attempts):
             failed_list = []
             total_items = len(queue_items)
@@ -969,13 +974,22 @@ class Download:
                             logger.warning("Unexpected worker failure during batch download: %s", exc, exc_info=True)
             current_ids = {str(item.get("id")) for item in queue_items if item.get("id") is not None}
             failed_ids = {str(entry["item"].get("id")) for entry in failed_list if entry["item"].get("id") is not None}
-            succeeded_ids.update(current_ids - failed_ids)
+            # 已存在且校验通过的文件走 _download_status=skipped, 计跳过而非新下载成功
+            skipped_ids = {str(item.get("id")) for item in queue_items if item.get("id") is not None and item.get("_download_status") == "skipped"}
+            skipped_all_ids.update(skipped_ids)
+            succeeded_ids.update(current_ids - failed_ids - skipped_ids)
+            stats["skipped"] = len(skipped_all_ids)
             stats["failed"] = len(failed_ids)
-            queue_items = [entry["item"] for entry in failed_list]
-            if not failed_list:
+            # 外层重试只重跑瞬时失败(network/proxy/generic/io); copyright/auth/http
+            # 是永久失败, 重跑注定失败还放大上游请求量(试听曲目被重复请求整批轮数)。
+            permanent_entries = [entry for entry in failed_list if entry.get("category") in {"copyright", "auth", "http"}]
+            retryable_entries = [entry for entry in failed_list if entry.get("category") not in {"copyright", "auth", "http"}]
+            permanent_all.extend(permanent_entries)
+            queue_items = [entry["item"] for entry in retryable_entries]
+            if not queue_items or attempt == max_attempts - 1:
+                failed_list = permanent_all + retryable_entries
                 break
-            if attempt < max_attempts - 1:
-                time.sleep(2)
+            time.sleep(2)
         stats["success"] = len(succeeded_ids)
         stats["invalid"], stats["failed"] = self._split_failed_entries(failed_list)
         console.print(f"[{C_DIM}]结果统计: 成功 {stats['success']} / 失败 {stats['failed']} / 跳过 {stats['skipped']} / 无效 {stats['invalid']}[/{C_DIM}]")
@@ -1154,6 +1168,20 @@ class Download:
                     raise DownloadPipelineError(category, f"{category} 失败: {last_error}", hint=hint)
 
                 time.sleep(_backoff(attempts[category]))
+        # 完整性闸: Content-Length 只在部分上游/代理响应里存在, chunked 响应
+        # 截断时大小校验完全失效。rename 前用 mutagen 实际解析下载体, 解析
+        # 不过即视为损坏(network 可重试), 绝不把坏文件落成最终音频。
+        try:
+            MP3(temp_file) if is_mp3 else FLAC(temp_file)
+        except (MutagenError, OSError, ValueError) as exc:
+            with contextlib.suppress(OSError):
+                os.remove(temp_file)
+            track_metadata["_download_status"] = "failed"
+            raise DownloadPipelineError(
+                "network",
+                f"下载内容校验失败(非有效{'MP3' if is_mp3 else 'FLAC'}): {exc}",
+                hint="响应体损坏或被截断，已丢弃并重试。",
+            )
         try:
             if is_mp3:
                 metadata.tag_mp3(temp_file, root_dir, final_file, track_metadata, album_or_track_metadata, is_track, em_image=self.embed_art)
@@ -1218,10 +1246,20 @@ def _get_extra_proxy(proxy_url, dirn, filename):
     extra_file = os.path.join(dirn, filename)
     if os.path.isfile(extra_file):
         return
+    # 原子写: 直接写最终路径时截断响应会留下半截 cover.jpg/booklet,
+    # 且下次运行 isfile 命中即跳过, 坏资产被永久缓存。
+    tmp_file = extra_file + ".part"
     try:
         response = requests.get(proxy_url, timeout=10)
         response.raise_for_status()
-        with open(extra_file, "wb") as file_obj:
-            file_obj.write(response.content)
+        body = response.content
+        total = int(response.headers.get("Content-Length") or 0)
+        if total and len(body) != total:
+            raise OSError(f"资产大小不匹配: expected={total}, actual={len(body)}")
+        with open(tmp_file, "wb") as file_obj:
+            file_obj.write(body)
+        os.replace(tmp_file, extra_file)
     except (requests.exceptions.RequestException, OSError) as exc:
         logger.warning("Extra asset download failed for %s: %s", extra_file, exc)
+        with contextlib.suppress(OSError):
+            os.remove(tmp_file)

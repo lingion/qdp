@@ -1,7 +1,7 @@
 import json
+import os
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 
@@ -10,20 +10,20 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 def test_webplayer_smoke_cli_json_mode():
     repo = REPO_ROOT
-    proc = None
-    for attempt in range(2):
-        proc = subprocess.run(
-            [sys.executable, 'scripts/webplayer_smoke.py', '--json'],
-            cwd=repo,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode == 0:
-            break
-        if attempt == 0:
-            time.sleep(1.0)
-    assert proc is not None
+    # 离线模式: 测试禁打真实 Qobuz API。QDP_WEB_OFFLINE=1 时 _get_client
+    # 直接抛 AuthenticationError, 凭据相关端点回 auth_failed 信封并被
+    # smoke 标记 skipped; 本地静态资源/版本/DOM 契约仍然全量校验。
+    env = dict(os.environ)
+    env['QDP_WEB_OFFLINE'] = '1'
+    env['PYTHONPATH'] = str(repo) + os.pathsep + env.get('PYTHONPATH', '')
+    proc = subprocess.run(
+        [sys.executable, 'scripts/webplayer_smoke.py', '--json'],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
     assert proc.returncode == 0, proc.stderr or proc.stdout
     payload = json.loads(proc.stdout)
     assert payload['ok'] is True
